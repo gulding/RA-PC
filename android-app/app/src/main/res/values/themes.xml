@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.Rapc" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF0A0F1A</item>
+        <item name="android:navigationBarColor">#FF0A0F1A</item>
+    </style>
+</resources>

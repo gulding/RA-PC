@@ -1,0 +1,31 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer security monitor frame -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#0E1B2E"
+        android:pathData="M28,31 h52 a4,4 0 0,1 4,4 v32 a4,4 0 0,1 -4,4 h-52 a4,4 0 0,1 -4,-4 v-32 a4,4 0 0,1 4,-4 z" />
+    <!-- Stand -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M44,77 h20 M54,71 v6" />
+    <!-- Pointer arrow inside screen -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M43,41 L43,60 L48.5,55.5 L52.5,63 L56,61.2 L52,53.8 L59,53.8 Z" />
+    <!-- Encrypted signal arcs -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M62,43 A9,9 0 0,1 71,52 M62,48 A4,4 0 0,1 66,52" />
+</vector>
