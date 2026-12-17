@@ -9,9 +9,12 @@ use jni::JNIEnv;
 use jni::JavaVM;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
-use rapc_protocol::{ControlMessage, MouseButton, RpcCommand};
+use rapc_protocol::{ControlMessage, MouseButton, PairRequest, RpcCommand};
 
-use crate::client::{ConnectParams, RapcSessionHandle, SessionCallbacks, execute_iroh_rpc_blocking};
+use crate::client::{
+    ConnectParams, RapcSessionHandle, SessionCallbacks, execute_iroh_pair_blocking,
+    execute_iroh_rpc_blocking,
+};
 
 static HANDLES: OnceLock<Mutex<HashMap<i64, Arc<RapcSessionHandle>>>> = OnceLock::new();
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
@@ -274,8 +277,8 @@ pub extern "system" fn Java_com_rapc_app_nativecore_RapcNativeClient_nativeConne
         device_id: dev_id,
         max_width: max_width.clamp(320, 3840) as u16,
         max_height: max_height.clamp(240, 2160) as u16,
-        target_fps: target_fps.clamp(5, 60) as u8,
-        bitrate_kbps: bitrate_kbps.clamp(300, 25_000) as u32,
+        target_fps: target_fps.clamp(5, 120) as u8,
+        bitrate_kbps: bitrate_kbps.clamp(300, 50_000) as u32,
         view_only: view_only != 0,
     };
 
@@ -369,6 +372,46 @@ pub extern "system" fn Java_com_rapc_app_nativecore_RapcNativeClient_nativeIrohR
         Err(e) => {
             serde_json::json!({ "ok": false, "error": format!("{e:#}") })
         }
+    };
+
+    make_jstr(&mut env, &envelope.to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rapc_app_nativecore_RapcNativeClient_nativeIrohPair(
+    mut env: JNIEnv,
+    _class: JClass,
+    iroh_id: JString,
+    pairing_token: JString,
+    device_name: JString,
+    public_key_spki_b64: JString,
+) -> jstring {
+    let make_jstr = |env: &mut JNIEnv, s: &str| -> jstring {
+        env.new_string(s)
+            .map(|js| js.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    };
+
+    let Some(iroh) = jstr_opt(&mut env, iroh_id) else {
+        return make_jstr(&mut env, r#"{"ok":false,"error":"Missing Iroh P2P ID"}"#);
+    };
+    let Some(tok) = jstr_opt(&mut env, pairing_token) else {
+        return make_jstr(&mut env, r#"{"ok":false,"error":"Missing pairing token"}"#);
+    };
+    let dev_name = jstr_opt(&mut env, device_name).unwrap_or_else(|| "Android Device".into());
+    let Some(spki) = jstr_opt(&mut env, public_key_spki_b64) else {
+        return make_jstr(&mut env, r#"{"ok":false,"error":"Missing public key SPKI"}"#);
+    };
+
+    let req = PairRequest {
+        pairing_token: tok,
+        device_name: dev_name,
+        public_key_spki_b64: spki,
+    };
+
+    let envelope = match execute_iroh_pair_blocking(&iroh, req) {
+        Ok((route, pair)) => serde_json::json!({ "ok": true, "route": route, "pair": pair }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
     };
 
     make_jstr(&mut env, &envelope.to_string())
@@ -483,8 +526,8 @@ pub extern "system" fn Java_com_rapc_app_nativecore_RapcNativeClient_nativeSetQu
         h.set_quality(
             max_width.clamp(320, 3840) as u16,
             max_height.clamp(240, 2160) as u16,
-            target_fps.clamp(5, 60) as u8,
-            bitrate_kbps.clamp(300, 25_000) as u32,
+            target_fps.clamp(5, 120) as u8,
+            bitrate_kbps.clamp(300, 50_000) as u32,
         );
     }
 }

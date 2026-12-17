@@ -90,8 +90,8 @@ impl MfH264Encoder {
         ensure_mf_started();
         let w = (width & !1).max(16);
         let h = (height & !1).max(16);
-        let fps = fps.clamp(5, 60);
-        let bitrate_kbps = bitrate_kbps.clamp(300, 30_000);
+        let fps = fps.clamp(5, 120);
+        let bitrate_kbps = bitrate_kbps.clamp(300, 50_000);
 
         // Try Hardware H.264 MFT first (RTX 3060 NVENC / AMD AMF / Intel QSV), then built-in Windows SW H.264 MFT
         let passes = [
@@ -344,7 +344,7 @@ impl MfH264Encoder {
     }
 
     pub fn update_bitrate(&mut self, bitrate_kbps: u32) {
-        let clamped = bitrate_kbps.clamp(300, 30_000);
+        let clamped = bitrate_kbps.clamp(300, 50_000);
         if clamped == self.bitrate_kbps {
             return;
         }

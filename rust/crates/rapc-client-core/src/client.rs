@@ -11,9 +11,10 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use rapc_protocol::{
     ControlMessage, InputEvent, MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, MouseButton,
-    MouseMoveDatagram, PROTOCOL_VERSION, QUIC_ALPN, RpcCommand, VideoCodec, VideoFrameHeader,
-    build_pinned_quic_client_config, build_rpc_challenge_payload, build_session_challenge_payload,
-    generate_random_hex, now_unix_millis, now_unix_seconds, read_json_frame, write_json_frame,
+    MouseMoveDatagram, PROTOCOL_VERSION, PairRequest, PairResponse, QUIC_ALPN, RpcCommand,
+    VideoCodec, VideoFrameHeader, build_pinned_quic_client_config, build_rpc_challenge_payload,
+    build_session_challenge_payload, generate_random_hex, now_unix_millis, now_unix_seconds,
+    read_json_frame, write_json_frame,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, OnceCell, mpsc};
@@ -458,6 +459,55 @@ where
         match resp {
             ControlMessage::Error { code, message } => Err(anyhow::anyhow!("{code}: {message}")),
             ok_msg => Ok((route_label, ok_msg)),
+        }
+    })
+}
+
+/// Performs initial QR pairing directly over Built-In Iroh P2P (Post-Quantum TLS 1.3),
+/// so pairing works even when the phone is on 4G/5G or isolated Wi-Fi.
+pub fn execute_iroh_pair_blocking(
+    iroh_id: &str,
+    request: PairRequest,
+) -> Result<(String, PairResponse)> {
+    let iroh_id = iroh_id.trim().to_string();
+    shared_runtime().block_on(async move {
+        let target_id: iroh::EndpointId = iroh_id
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid Iroh EndpointId: {e}"))?;
+        let ep = shared_iroh_endpoint().await?;
+        let iroh_conn = tokio::time::timeout(
+            Duration::from_secs(12),
+            ep.connect(target_id, QUIC_ALPN),
+        )
+        .await
+        .context("Timed out connecting to PC over Iroh P2P for pairing")?
+        .map_err(|e| anyhow::anyhow!("Iroh P2P pair connect failed: {e}"))?;
+
+        let conn = ClientConn::Iroh(iroh_conn);
+        let (route_label, _) = conn.live_route_and_rtt();
+        let (mut send, mut recv) = conn.open_bi().await?;
+
+        write_json_frame(
+            &mut send,
+            &ControlMessage::PairP2pRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            },
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await?;
+
+        let resp: ControlMessage = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_json_frame(&mut recv, MAX_CONTROL_FRAME_BYTES),
+        )
+        .await??;
+
+        conn.close("pair_complete");
+        match resp {
+            ControlMessage::PairP2pResponse { response } => Ok((route_label, response)),
+            ControlMessage::Error { code, message } => Err(anyhow::anyhow!("{code}: {message}")),
+            other => Err(anyhow::anyhow!("Unexpected P2P pair reply: {other:?}")),
         }
     })
 }

@@ -4,6 +4,8 @@ import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.fragment.app.FragmentActivity
 import com.rapc.app.ui.RapcApp
 import com.rapc.app.ui.RapcViewModel
@@ -16,7 +18,8 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            RapcTheme {
+            val uiPrefs by viewModel.uiPrefs.collectAsState()
+            RapcTheme(themeId = uiPrefs.daisyTheme) {
                 RapcApp(activity = this, viewModel = viewModel)
             }
         }

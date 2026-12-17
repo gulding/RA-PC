@@ -175,6 +175,12 @@ impl ScreenCapturer {
             Self::Gdi(c) => c.capture_frame(),
         }
     }
+
+    pub fn recycle_buffer(&mut self, buf: Vec<u8>) {
+        if let Self::Dxgi(c) = self {
+            c.recycle_buffer(buf);
+        }
+    }
 }
 
 pub enum CaptureOutcome {
@@ -344,6 +350,7 @@ pub struct DxgiCapturer {
     width: u16,
     height: u16,
     last_bgra: Vec<u8>,
+    scratch_bgra: Vec<u8>,
     pointer: PointerState,
 }
 
@@ -420,6 +427,7 @@ impl DxgiCapturer {
             width,
             height,
             last_bgra: vec![0u8; (width as usize) * (height as usize) * 4],
+            scratch_bgra: vec![0u8; (width as usize) * (height as usize) * 4],
             pointer: PointerState::default(),
         })
     }
@@ -487,7 +495,8 @@ impl DxgiCapturer {
         }
 
         let mut had_pixels = false;
-        if frame_info.LastPresentTime != 0 {
+        // Only perform GPU -> CPU staging copy when DWM actually accumulated a new desktop frame
+        if frame_info.LastPresentTime != 0 && frame_info.AccumulatedFrames > 0 {
             if let Some(res) = resource {
                 let tex: ID3D11Texture2D = res.cast()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -529,15 +538,28 @@ impl DxgiCapturer {
                         let w = self.width as usize;
                         let h = self.height as usize;
                         let row_bytes = w * 4;
-                        self.last_bgra.resize(row_bytes * h, 0);
+                        let total_bytes = row_bytes * h;
+                        if self.last_bgra.len() != total_bytes {
+                            self.last_bgra.resize(total_bytes, 0);
+                        }
                         let src_ptr = mapped.pData as *const u8;
                         let src_pitch = mapped.RowPitch as usize;
 
-                        for y in 0..h {
-                            let src_slice =
-                                std::slice::from_raw_parts(src_ptr.add(y * src_pitch), row_bytes);
-                            self.last_bgra[y * row_bytes..(y + 1) * row_bytes]
-                                .copy_from_slice(src_slice);
+                        if src_pitch == row_bytes {
+                            std::ptr::copy_nonoverlapping(
+                                src_ptr,
+                                self.last_bgra.as_mut_ptr(),
+                                total_bytes,
+                            );
+                        } else {
+                            for y in 0..h {
+                                let src_slice = std::slice::from_raw_parts(
+                                    src_ptr.add(y * src_pitch),
+                                    row_bytes,
+                                );
+                                self.last_bgra[y * row_bytes..(y + 1) * row_bytes]
+                                    .copy_from_slice(src_slice);
+                            }
                         }
                         self.context.Unmap(staging, 0);
                         had_pixels = true;
@@ -552,14 +574,27 @@ impl DxgiCapturer {
             return Ok(CaptureOutcome::Timeout);
         }
 
-        let mut frame = self.last_bgra.clone();
-        self.pointer
-            .composite_onto_bgra(&mut frame, self.width as usize, self.height as usize);
+        // Reuse scratch buffer to avoid ~8.3 MB/frame heap allocations at 60-120fps
+        if self.scratch_bgra.len() != self.last_bgra.len() {
+            self.scratch_bgra.resize(self.last_bgra.len(), 0);
+        }
+        self.scratch_bgra.copy_from_slice(&self.last_bgra);
+        self.pointer.composite_onto_bgra(
+            &mut self.scratch_bgra,
+            self.width as usize,
+            self.height as usize,
+        );
         Ok(CaptureOutcome::Frame {
             width: self.width,
             height: self.height,
-            bgra: frame,
+            bgra: std::mem::take(&mut self.scratch_bgra),
         })
+    }
+
+    pub fn recycle_buffer(&mut self, buf: Vec<u8>) {
+        if buf.capacity() >= self.scratch_bgra.capacity() {
+            self.scratch_bgra = buf;
+        }
     }
 }
 
@@ -578,26 +613,261 @@ pub fn fit_even_dimensions(src_w: u16, src_h: u16, max_w: u16, max_h: u16) -> (u
     (dw, dh)
 }
 
-/// Fast integer BT.601 BGRA -> tightly-packed NV12 converter with optional nearest/box downscale.
-/// Guarantees valid even-dimension Y plane + interleaved UV plane for H.264 encoders.
-pub fn bgra_to_nv12(
-    bgra: &[u8],
+/// Reusable persistent thread pool for ultra-low-overhead BGRA -> NV12 conversion.
+/// Spawns helper threads once per session (zero Win32 thread creation syscalls per frame).
+pub struct Nv12Converter {
+    workers: Vec<std::thread::JoinHandle<()>>,
+    shared: std::sync::Arc<Nv12PoolShared>,
+}
+
+struct Nv12Job {
+    bgra_ptr: usize,
+    y_ptr: usize,
+    uv_ptr: usize,
     src_w: usize,
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
-    out_nv12: &mut Vec<u8>,
+    same_size: bool,
+    x_step: usize,
+    y_step: usize,
+    bands: usize,
+}
+
+struct Nv12PoolState {
+    generation: u64,
+    shutdown: bool,
+    pending_workers: usize,
+    job: Option<Nv12Job>,
+}
+
+struct Nv12PoolShared {
+    mutex: std::sync::Mutex<Nv12PoolState>,
+    cv_start: std::sync::Condvar,
+    cv_done: std::sync::Condvar,
+}
+
+impl Nv12Converter {
+    pub fn new(extra_workers: usize) -> Self {
+        let count = extra_workers.clamp(1, 4);
+        let shared = std::sync::Arc::new(Nv12PoolShared {
+            mutex: std::sync::Mutex::new(Nv12PoolState {
+                generation: 0,
+                shutdown: false,
+                pending_workers: 0,
+                job: None,
+            }),
+            cv_start: std::sync::Condvar::new(),
+            cv_done: std::sync::Condvar::new(),
+        });
+
+        let mut workers = Vec::with_capacity(count);
+        for worker_idx in 0..count {
+            let s = std::sync::Arc::clone(&shared);
+            workers.push(std::thread::spawn(move || {
+                let mut seen_gen = 0u64;
+                loop {
+                    let job_params = {
+                        let mut guard = s.mutex.lock().unwrap();
+                        while !guard.shutdown && guard.generation == seen_gen {
+                            guard = s.cv_start.wait(guard).unwrap();
+                        }
+                        if guard.shutdown {
+                            return;
+                        }
+                        seen_gen = guard.generation;
+                        guard.job.as_ref().map(|j| {
+                            (
+                                j.bgra_ptr,
+                                j.y_ptr,
+                                j.uv_ptr,
+                                j.src_w,
+                                j.src_h,
+                                j.dst_w,
+                                j.dst_h,
+                                j.same_size,
+                                j.x_step,
+                                j.y_step,
+                                j.bands,
+                            )
+                        })
+                    };
+
+                    if let Some((
+                        bgra_ptr,
+                        y_ptr,
+                        uv_ptr,
+                        src_w,
+                        src_h,
+                        dst_w,
+                        dst_h,
+                        same_size,
+                        x_step,
+                        y_step,
+                        bands,
+                    )) = job_params
+                    {
+                        let (start_dy, end_dy) = band_row_range(dst_h, bands, worker_idx + 1);
+                        if start_dy < end_dy {
+                            unsafe {
+                                convert_nv12_rows(
+                                    bgra_ptr as *const u8,
+                                    y_ptr as *mut u8,
+                                    uv_ptr as *mut u8,
+                                    src_w,
+                                    src_h,
+                                    dst_w,
+                                    start_dy,
+                                    end_dy,
+                                    same_size,
+                                    x_step,
+                                    y_step,
+                                );
+                            }
+                        }
+                    }
+
+                    let mut guard = s.mutex.lock().unwrap();
+                    guard.pending_workers = guard.pending_workers.saturating_sub(1);
+                    if guard.pending_workers == 0 {
+                        s.cv_done.notify_one();
+                    }
+                }
+            }));
+        }
+
+        Self { workers, shared }
+    }
+
+    pub fn convert(
+        &self,
+        bgra: &[u8],
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+        out_nv12: &mut Vec<u8>,
+    ) {
+        let y_size = dst_w * dst_h;
+        let uv_size = y_size / 2;
+        if out_nv12.len() != y_size + uv_size {
+            out_nv12.resize(y_size + uv_size, 0);
+        }
+        let same_size = src_w == dst_w && src_h == dst_h;
+        let x_step = (src_w << 16) / dst_w.max(1);
+        let y_step = (src_h << 16) / dst_h.max(1);
+
+        let bgra_ptr = bgra.as_ptr() as usize;
+        let y_ptr = out_nv12.as_mut_ptr() as usize;
+        let uv_ptr = unsafe { out_nv12.as_mut_ptr().add(y_size) } as usize;
+
+        if dst_h < 240 || dst_w * dst_h < 640 * 360 || self.workers.is_empty() {
+            unsafe {
+                convert_nv12_rows(
+                    bgra_ptr as *const u8,
+                    y_ptr as *mut u8,
+                    uv_ptr as *mut u8,
+                    src_w,
+                    src_h,
+                    dst_w,
+                    0,
+                    dst_h,
+                    same_size,
+                    x_step,
+                    y_step,
+                );
+            }
+            return;
+        }
+
+        let bands = self.workers.len() + 1;
+        {
+            let mut guard = self.shared.mutex.lock().unwrap();
+            guard.job = Some(Nv12Job {
+                bgra_ptr,
+                y_ptr,
+                uv_ptr,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                same_size,
+                x_step,
+                y_step,
+                bands,
+            });
+            guard.pending_workers = self.workers.len();
+            guard.generation = guard.generation.wrapping_add(1);
+            self.shared.cv_start.notify_all();
+        }
+
+        // Calling thread handles band 0 concurrently while workers handle bands 1..bands
+        let (start_dy, end_dy) = band_row_range(dst_h, bands, 0);
+        if start_dy < end_dy {
+            unsafe {
+                convert_nv12_rows(
+                    bgra_ptr as *const u8,
+                    y_ptr as *mut u8,
+                    uv_ptr as *mut u8,
+                    src_w,
+                    src_h,
+                    dst_w,
+                    start_dy,
+                    end_dy,
+                    same_size,
+                    x_step,
+                    y_step,
+                );
+            }
+        }
+
+        let mut guard = self.shared.mutex.lock().unwrap();
+        while guard.pending_workers > 0 {
+            guard = self.shared.cv_done.wait(guard).unwrap();
+        }
+        guard.job = None;
+    }
+}
+
+impl Drop for Nv12Converter {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.shared.mutex.lock().unwrap();
+            guard.shutdown = true;
+            self.shared.cv_start.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn band_row_range(dst_h: usize, bands: usize, idx: usize) -> (usize, usize) {
+    let rows_per_band = ((dst_h / bands) & !1).max(2);
+    let start = (idx * rows_per_band).min(dst_h);
+    let end = if idx + 1 >= bands {
+        dst_h
+    } else {
+        ((idx + 1) * rows_per_band).min(dst_h)
+    };
+    (start, end)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn convert_nv12_rows(
+    bgra: *const u8,
+    y_plane: *mut u8,
+    uv_plane: *mut u8,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    start_dy: usize,
+    end_dy: usize,
+    same_size: bool,
+    x_step: usize,
+    y_step: usize,
 ) {
-    let y_size = dst_w * dst_h;
-    let uv_size = y_size / 2;
-    out_nv12.resize(y_size + uv_size, 0);
-    let (y_plane, uv_plane) = out_nv12.split_at_mut(y_size);
-
-    let same_size = src_w == dst_w && src_h == dst_h;
-    let x_step = (src_w << 16) / dst_w;
-    let y_step = (src_h << 16) / dst_h;
-
-    for dy in (0..dst_h).step_by(2) {
+    for dy in (start_dy..end_dy).step_by(2) {
         let sy0 = if same_size { dy } else { (dy * y_step) >> 16 }.min(src_h - 1);
         let sy1 = if same_size {
             (dy + 1).min(src_h - 1)
@@ -606,45 +876,58 @@ pub fn bgra_to_nv12(
         }
         .min(src_h - 1);
 
-        let src_row0 = sy0 * src_w * 4;
-        let src_row1 = sy1 * src_w * 4;
-        let y_row0 = dy * dst_w;
-        let y_row1 = (dy + 1) * dst_w;
-        let uv_row = (dy / 2) * dst_w;
+        let src_row0 = unsafe { bgra.add(sy0 * src_w * 4) };
+        let src_row1 = unsafe { bgra.add(sy1 * src_w * 4) };
+        let y_top = unsafe { y_plane.add(dy * dst_w) };
+        let y_bot = unsafe { y_plane.add((dy + 1) * dst_w) };
+        let uv_row = unsafe { uv_plane.add((dy / 2) * dst_w) };
 
-        for dx in (0..dst_w).step_by(2) {
-            let sx0 = if same_size { dx } else { (dx * x_step) >> 16 }.min(src_w - 1);
-            let sx1 = if same_size {
-                (dx + 1).min(src_w - 1)
-            } else {
-                ((dx + 1) * x_step) >> 16
+        if same_size {
+            for dx in (0..dst_w).step_by(2) {
+                let p0 = dx * 4;
+                let p1 = p0 + 4;
+                unsafe {
+                    let (b00, g00, r00) = (*src_row0.add(p0) as i32, *src_row0.add(p0 + 1) as i32, *src_row0.add(p0 + 2) as i32);
+                    let (b01, g01, r01) = (*src_row0.add(p1) as i32, *src_row0.add(p1 + 1) as i32, *src_row0.add(p1 + 2) as i32);
+                    let (b10, g10, r10) = (*src_row1.add(p0) as i32, *src_row1.add(p0 + 1) as i32, *src_row1.add(p0 + 2) as i32);
+                    let (b11, g11, r11) = (*src_row1.add(p1) as i32, *src_row1.add(p1 + 1) as i32, *src_row1.add(p1 + 2) as i32);
+
+                    *y_top.add(dx) = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as u8;
+                    *y_top.add(dx + 1) = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as u8;
+                    *y_bot.add(dx) = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as u8;
+                    *y_bot.add(dx + 1) = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16) as u8;
+
+                    let r_avg = (r00 + r01 + r10 + r11) >> 2;
+                    let g_avg = (g00 + g01 + g10 + g11) >> 2;
+                    let b_avg = (b00 + b01 + b10 + b11) >> 2;
+
+                    *uv_row.add(dx) = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    *uv_row.add(dx + 1) = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(0, 255) as u8;
+                }
             }
-            .min(src_w - 1);
+        } else {
+            for dx in (0..dst_w).step_by(2) {
+                let sx0 = ((dx * x_step) >> 16).min(src_w - 1) * 4;
+                let sx1 = (((dx + 1) * x_step) >> 16).min(src_w - 1) * 4;
+                unsafe {
+                    let (b00, g00, r00) = (*src_row0.add(sx0) as i32, *src_row0.add(sx0 + 1) as i32, *src_row0.add(sx0 + 2) as i32);
+                    let (b01, g01, r01) = (*src_row0.add(sx1) as i32, *src_row0.add(sx1 + 1) as i32, *src_row0.add(sx1 + 2) as i32);
+                    let (b10, g10, r10) = (*src_row1.add(sx0) as i32, *src_row1.add(sx0 + 1) as i32, *src_row1.add(sx0 + 2) as i32);
+                    let (b11, g11, r11) = (*src_row1.add(sx1) as i32, *src_row1.add(sx1 + 1) as i32, *src_row1.add(sx1 + 2) as i32);
 
-            let p00 = src_row0 + sx0 * 4;
-            let p01 = src_row0 + sx1 * 4;
-            let p10 = src_row1 + sx0 * 4;
-            let p11 = src_row1 + sx1 * 4;
+                    *y_top.add(dx) = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as u8;
+                    *y_top.add(dx + 1) = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as u8;
+                    *y_bot.add(dx) = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as u8;
+                    *y_bot.add(dx + 1) = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16) as u8;
 
-            let (b00, g00, r00) = (bgra[p00] as i32, bgra[p00 + 1] as i32, bgra[p00 + 2] as i32);
-            let (b01, g01, r01) = (bgra[p01] as i32, bgra[p01 + 1] as i32, bgra[p01 + 2] as i32);
-            let (b10, g10, r10) = (bgra[p10] as i32, bgra[p10 + 1] as i32, bgra[p10 + 2] as i32);
-            let (b11, g11, r11) = (bgra[p11] as i32, bgra[p11 + 1] as i32, bgra[p11 + 2] as i32);
+                    let r_avg = (r00 + r01 + r10 + r11) >> 2;
+                    let g_avg = (g00 + g01 + g10 + g11) >> 2;
+                    let b_avg = (b00 + b01 + b10 + b11) >> 2;
 
-            y_plane[y_row0 + dx] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as u8;
-            y_plane[y_row0 + dx + 1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as u8;
-            y_plane[y_row1 + dx] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as u8;
-            y_plane[y_row1 + dx + 1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16) as u8;
-
-            let r_avg = (r00 + r01 + r10 + r11) >> 2;
-            let g_avg = (g00 + g01 + g10 + g11) >> 2;
-            let b_avg = (b00 + b01 + b10 + b11) >> 2;
-
-            let u = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(0, 255);
-            let v = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(0, 255);
-
-            uv_plane[uv_row + dx] = u as u8;
-            uv_plane[uv_row + dx + 1] = v as u8;
+                    *uv_row.add(dx) = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    *uv_row.add(dx + 1) = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(0, 255) as u8;
+                }
+            }
         }
     }
 }

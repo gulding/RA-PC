@@ -148,6 +148,7 @@ fn main() -> Result<()> {
         }
         other => {
             let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()?;
             rt.block_on(run_cli_async(cli.data_dir, other))
@@ -458,7 +459,7 @@ fn print_pairing_qr(payload: &PairingQrPayload) -> Result<()> {
         .build();
 
     println!("\n============================================================");
-    println!("  RA-PC PAIRING QR CODE (valid for 60 seconds, single-use)");
+    println!("  RA-PC PAIRING QR CODE (valid for 120 seconds, single-use)");
     println!("  Host: {}  LAN: {}:{}  QUIC: {}", payload.name, payload.host, payload.port, payload.qport);
     if let Some(iroh) = &payload.iroh {
         let short = if iroh.len() > 20 {

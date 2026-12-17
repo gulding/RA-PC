@@ -21,7 +21,7 @@ use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::mpsc;
 
 use crate::capture::{
-    CaptureOutcome, ScreenCapturer, bgra_to_nv12, enable_dpi_awareness, enumerate_displays,
+    CaptureOutcome, Nv12Converter, ScreenCapturer, enable_dpi_awareness, enumerate_displays,
     fit_even_dimensions,
 };
 use crate::desktop::switch_to_input_desktop;
@@ -67,7 +67,7 @@ enum CaptureControl {
     Shutdown,
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -271,12 +271,36 @@ fn send_video_channel(
     }
 }
 
+#[cfg(windows)]
+struct HighResTimerGuard;
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        unsafe {
+            let _ = windows::Win32::Media::timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
 fn run_capture_and_input_thread(
     mut cfg: CaptureConfig,
     ctrl_rx: std::sync::mpsc::Receiver<CaptureControl>,
     out_tx: mpsc::Sender<Vec<u8>>,
     running: Arc<AtomicBool>,
 ) {
+    #[cfg(windows)]
+    let _timer_guard = HighResTimerGuard::acquire();
     enable_dpi_awareness();
     let _ = switch_to_input_desktop();
     let mut displays: Vec<DisplayInfo> = enumerate_displays();
@@ -338,11 +362,13 @@ fn run_capture_and_input_thread(
     );
 
     let mut injector = InputInjector::new(cfg.dry_run);
+    let nv12_conv = Nv12Converter::new(3);
     let mut nv12_buf = Vec::new();
     let mut frame_id = 0u64;
     let mut force_keyframe = true;
     let start_instant = Instant::now();
     let mut last_desktop_check = Instant::now();
+    let mut last_present = Instant::now();
     let mut next_frame_due = Instant::now();
 
     while running.load(Ordering::SeqCst) {
@@ -364,8 +390,8 @@ fn run_capture_and_input_thread(
                 } => {
                     cfg.max_width = max_width;
                     cfg.max_height = max_height;
-                    cfg.target_fps = target_fps.clamp(5, 60);
-                    cfg.bitrate_kbps = bitrate_kbps.clamp(300, 30_000);
+                    cfg.target_fps = target_fps.clamp(5, 120);
+                    cfg.bitrate_kbps = bitrate_kbps.clamp(300, 50_000);
 
                     let (cur_sw, cur_sh) = capturer
                         .as_ref()
@@ -466,13 +492,24 @@ fn run_capture_and_input_thread(
             }
         }
 
-        let frame_interval = Duration::from_millis((1000 / cfg.target_fps.max(1) as u64).max(8));
+        // Microsecond-accurate frame pacing + low-CPU kernel sleep when desktop is static
+        let frame_interval = Duration::from_micros((1_000_000u64 / cfg.target_fps.max(1) as u64).max(4_000));
         let now = Instant::now();
-        if now < next_frame_due {
-            std::thread::sleep(Duration::from_millis(2));
-            continue;
-        }
-        next_frame_due = now + frame_interval;
+        let desktop_idle = last_present.elapsed() > Duration::from_millis(350);
+        let wait_ms = if now < next_frame_due {
+            let rem = next_frame_due - now;
+            if rem > Duration::from_millis(2) {
+                std::thread::sleep(rem - Duration::from_millis(1));
+                continue;
+            }
+            1u32
+        } else if desktop_idle && !force_keyframe {
+            // Zero-CPU kernel sleep inside DXGI until a pixel or mouse cursor actually changes
+            33u32
+        } else {
+            (frame_interval.as_millis() as u32).clamp(4, 16)
+        };
+        next_frame_due = Instant::now() + frame_interval;
 
         // Acquire BGRA frame (real DXGI or synthetic dry-run test pattern)
         let bgra_opt: Option<(u16, u16, Vec<u8>)> = if cfg.dry_run {
@@ -487,7 +524,7 @@ fn run_capture_and_input_thread(
                 force_keyframe = true;
             }
             if let Some(cap) = capturer.as_mut() {
-                match cap.capture_frame(16) {
+                match cap.capture_frame(wait_ms) {
                     Ok(CaptureOutcome::Frame {
                         width,
                         height,
@@ -527,6 +564,7 @@ fn run_capture_and_input_thread(
         let Some((fw, fh, bgra)) = bgra_opt else {
             continue;
         };
+        last_present = Instant::now();
 
         // Recreate encoder if monitor resolution changed dynamically
         let (target_w, target_h) = fit_even_dimensions(fw, fh, cfg.max_width, cfg.max_height);
@@ -551,7 +589,7 @@ fn run_capture_and_input_thread(
             }
         }
 
-        bgra_to_nv12(
+        nv12_conv.convert(
             &bgra,
             fw as usize,
             fh as usize,
@@ -559,6 +597,9 @@ fn run_capture_and_input_thread(
             enc_h as usize,
             &mut nv12_buf,
         );
+        if let Some(cap) = capturer.as_mut() {
+            cap.recycle_buffer(bgra);
+        }
 
         let pts_us = start_instant.elapsed().as_micros() as u64;
         match encoder.encode_nv12(&nv12_buf, pts_us, force_keyframe) {
@@ -634,9 +675,9 @@ fn run_self_test() -> Result<()> {
     let mut capturer = ScreenCapturer::open(0, &primary);
     let (w, h) = capturer.dimensions();
     let (ew, eh) = fit_even_dimensions(w, h, 1920, 1080);
-    let mut encoder = MfH264Encoder::new(ew, eh, 60, 8000).context("MF H.264 init failed")?;
+    let mut encoder = MfH264Encoder::new(ew, eh, 120, 18000).context("MF H.264 init failed")?;
     println!(
-        "Capture backend: {} | Encoder: '{}' ({}x{} -> {}x{} @ 60fps)",
+        "Capture backend: {} | Encoder: '{}' ({}x{} -> {}x{} @ 120fps target)",
         capturer.backend_name(),
         encoder.encoder_name(),
         w,
@@ -645,20 +686,21 @@ fn run_self_test() -> Result<()> {
         eh
     );
 
+    let nv12_conv = Nv12Converter::new(3);
     let mut nv12 = Vec::new();
     let mut encoded_frames = 0u32;
     let mut total_bytes = 0usize;
     let t0 = Instant::now();
 
-    for i in 0..30u64 {
-        let frame_bgra = match capturer.capture_frame(50)? {
+    for i in 0..60u64 {
+        let frame_bgra = match capturer.capture_frame(8)? {
             CaptureOutcome::Frame { bgra, .. } => bgra,
             CaptureOutcome::Timeout => capturer
                 .last_frame_with_cursor()
                 .unwrap_or_else(|| vec![128u8; (w as usize) * (h as usize) * 4]),
             CaptureOutcome::AccessLost => break,
         };
-        bgra_to_nv12(
+        nv12_conv.convert(
             &frame_bgra,
             w as usize,
             h as usize,
@@ -666,16 +708,20 @@ fn run_self_test() -> Result<()> {
             eh as usize,
             &mut nv12,
         );
-        if let Some(enc) = encoder.encode_nv12(&nv12, i * 16_667, i == 0)? {
+        capturer.recycle_buffer(frame_bgra);
+        if let Some(enc) = encoder.encode_nv12(&nv12, i * 8_333, i == 0)? {
             encoded_frames += 1;
             total_bytes += enc.data.len();
         }
     }
     let elapsed = t0.elapsed();
+    let ms_per_frame = elapsed.as_secs_f64() * 1000.0 / encoded_frames.max(1) as f64;
+    let achieved_fps = 1000.0 / ms_per_frame.max(0.01);
     println!(
-        "Self-test complete: {encoded_frames} H.264 frames ({total_bytes} bytes) in {:.1} ms ({:.2} ms/frame)",
+        "Self-test complete: {encoded_frames} H.264 frames ({total_bytes} bytes) in {:.1} ms ({:.2} ms/frame ≈ {:.1} FPS)",
         elapsed.as_secs_f64() * 1000.0,
-        elapsed.as_secs_f64() * 1000.0 / encoded_frames.max(1) as f64
+        ms_per_frame,
+        achieved_fps
     );
     Ok(())
 }

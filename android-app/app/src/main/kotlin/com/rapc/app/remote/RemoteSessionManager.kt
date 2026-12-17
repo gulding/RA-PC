@@ -3,6 +3,7 @@ package com.rapc.app.remote
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.ConnectivityManager
 import android.view.Surface
 import com.rapc.app.crypto.RapcCrypto
 import com.rapc.app.model.DisplayInfo
@@ -12,6 +13,7 @@ import com.rapc.app.model.QualityPreset
 import com.rapc.app.model.RemoteSessionUiState
 import com.rapc.app.nativecore.RapcNativeClient
 import com.rapc.app.nativecore.RapcSessionCallback
+import com.rapc.app.network.NetworkQualityMonitor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,6 +25,10 @@ class RemoteSessionManager(
     private val onClipboardReceived: (String) -> Unit
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val networkMonitor = NetworkQualityMonitor(appContext)
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastAppliedWifiState: Boolean? = null
+
     private val _state = MutableStateFlow(RemoteSessionUiState())
     val state: StateFlow<RemoteSessionUiState> = _state.asStateFlow()
 
@@ -40,7 +46,7 @@ class RemoteSessionManager(
         decoder.attachSurface(surface)
     }
 
-    fun connect(profile: PcProfile, preset: QualityPreset = QualityPreset.AUTO) {
+    fun connect(profile: PcProfile, preset: QualityPreset = QualityPreset.SMART_AUTO) {
         disconnect()
         if (!RapcNativeClient.isLoaded) {
             _state.value = RemoteSessionUiState(
@@ -49,12 +55,29 @@ class RemoteSessionManager(
             return
         }
 
+        val resolved = networkMonitor.resolve(preset)
+        lastAppliedWifiState = resolved.isWifi
+
         _state.value = RemoteSessionUiState(
             connecting = true,
             connected = false,
             viewOnly = profile.defaultViewOnly,
-            qualityPreset = preset
+            qualityPreset = preset,
+            qualitySummary = resolved.summary
         )
+
+        // Live Wi-Fi <-> 4G/5G switching when Smart Auto is active
+        networkCallback = networkMonitor.registerChangeListener { isWifiNow ->
+            if (_state.value.qualityPreset == QualityPreset.SMART_AUTO && lastAppliedWifiState != isWifiNow) {
+                lastAppliedWifiState = isWifiNow
+                val next = networkMonitor.resolve(QualityPreset.SMART_AUTO)
+                _state.update { it.copy(qualitySummary = next.summary) }
+                val h = nativeHandle
+                if (h != 0L) {
+                    RapcNativeClient.nativeSetQuality(h, next.width, next.height, next.fps, next.bitrateKbps)
+                }
+            }
+        }
 
         val callback = object : RapcSessionCallback {
             override fun signChallenge(canonicalPayload: ByteArray): String? {
@@ -159,10 +182,10 @@ class RemoteSessionManager(
             quicPort = profile.quicPort,
             certFpHex = profile.certFingerprintSha256,
             deviceId = profile.deviceId,
-            maxWidth = preset.maxWidth,
-            maxHeight = preset.maxHeight,
-            targetFps = preset.fps,
-            bitrateKbps = preset.bitrateKbps,
+            maxWidth = resolved.width,
+            maxHeight = resolved.height,
+            targetFps = resolved.fps,
+            bitrateKbps = resolved.bitrateKbps,
             viewOnly = profile.defaultViewOnly,
             callback = callback
         )
@@ -238,15 +261,17 @@ class RemoteSessionManager(
     }
 
     fun setQualityPreset(preset: QualityPreset) {
-        _state.update { it.copy(qualityPreset = preset) }
+        val resolved = networkMonitor.resolve(preset)
+        lastAppliedWifiState = resolved.isWifi
+        _state.update { it.copy(qualityPreset = preset, qualitySummary = resolved.summary) }
         val h = nativeHandle
         if (h != 0L) {
             RapcNativeClient.nativeSetQuality(
                 h,
-                preset.maxWidth,
-                preset.maxHeight,
-                preset.fps,
-                preset.bitrateKbps
+                resolved.width,
+                resolved.height,
+                resolved.fps,
+                resolved.bitrateKbps
             )
         }
     }
@@ -272,6 +297,9 @@ class RemoteSessionManager(
     }
 
     fun disconnect() {
+        networkMonitor.unregisterChangeListener(networkCallback)
+        networkCallback = null
+        lastAppliedWifiState = null
         val h = nativeHandle
         nativeHandle = 0L
         if (h != 0L) {

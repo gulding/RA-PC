@@ -2,6 +2,7 @@ package com.rapc.app.network
 
 import android.os.Build
 import com.rapc.app.crypto.RapcCrypto
+import com.rapc.app.model.IrohPairEnvelope
 import com.rapc.app.model.IrohRpcEnvelope
 import com.rapc.app.model.PairRequest
 import com.rapc.app.model.PairResponse
@@ -59,7 +60,8 @@ class RapcApiClient {
 
             for (host in hosts) {
                 runCatching {
-                    val client = pinnedClient(qr.fp, 4000)
+                    val timeout = if (!qr.iroh.isNullOrBlank()) 2200L else 4000L
+                    val client = pinnedClient(qr.fp, timeout)
                     val req = Request.Builder()
                         .url("https://$host:${qr.port}/api/v1/pair")
                         .post(bodyBytes.toRequestBody(jsonMedia))
@@ -73,6 +75,21 @@ class RapcApiClient {
                     }
                 }.onFailure { lastErr = it }
                 if (pairResp != null) break
+            }
+
+            // Automatic fallback: Pair directly over Built-In Iroh P2P (works even on 4G/5G!)
+            if (pairResp == null && !qr.iroh.isNullOrBlank() && RapcNativeClient.isLoaded) {
+                runCatching {
+                    val raw = RapcNativeClient.nativeIrohPair(
+                        irohId = qr.iroh,
+                        pairingToken = qr.tok,
+                        deviceName = deviceName,
+                        publicKeySpkiB64 = pubSpkiB64
+                    )
+                    val env = json.decodeFromString<IrohPairEnvelope>(raw)
+                    if (!env.ok) error(env.error ?: "Iroh P2P pairing failed")
+                    pairResp = env.pair ?: error("Empty P2P pair response")
+                }.onFailure { lastErr = it }
             }
 
             val resp = pairResp ?: run {

@@ -91,38 +91,46 @@ class H264SurfaceDecoder(
 
     private fun configureCodecLocked(targetSurface: Surface, width: Int, height: Int): Boolean {
         releaseCodecLocked()
-        return try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, width * height)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            mc.configure(format, targetSurface, null, 0)
-            mc.start()
-            codec = mc
-            configuredWidth = width
-            configuredHeight = height
-            running = true
+        // Try realtime low-latency DSP tuning first; fall back cleanly if an OEM decoder rejects KEY_OPERATING_RATE
+        val attempts = listOf(true, false)
+        for (aggressiveLowLatency in attempts) {
+            try {
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, width * height)
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                if (aggressiveLowLatency) {
+                    format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                }
+                val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                mc.configure(format, targetSurface, null, 0)
+                mc.start()
+                codec = mc
+                configuredWidth = width
+                configuredHeight = height
+                running = true
 
-            val t = Thread({ drainLoop(mc) }, "rapc-h264-drain")
-            t.priority = Thread.MAX_PRIORITY
-            t.start()
-            drainThread = t
-            Log.i(TAG, "Configured hardware H.264 MediaCodec ${width}x${height}")
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to configure MediaCodec: ${e.message}")
-            releaseCodecLocked()
-            false
+                val t = Thread({ drainLoop(mc) }, "rapc-h264-drain")
+                t.priority = Thread.MAX_PRIORITY
+                t.start()
+                drainThread = t
+                Log.i(TAG, "Configured realtime hardware H.264 MediaCodec ${width}x${height} (maxClock=$aggressiveLowLatency)")
+                return true
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaCodec configure (maxClock=$aggressiveLowLatency) failed: ${e.message}")
+                releaseCodecLocked()
+            }
         }
+        return false
     }
 
     private fun drainLoop(mc: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         while (running) {
             try {
-                val outIdx = mc.dequeueOutputBuffer(info, 15_000)
+                val outIdx = mc.dequeueOutputBuffer(info, 8_000)
                 if (outIdx >= 0) {
                     mc.releaseOutputBuffer(outIdx, true)
                 }

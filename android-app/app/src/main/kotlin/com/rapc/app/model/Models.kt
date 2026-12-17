@@ -76,6 +76,43 @@ data class IrohRpcEnvelope(
 )
 
 @Serializable
+data class IrohPairEnvelope(
+    val ok: Boolean = false,
+    val route: String = "P2P Anywhere",
+    val error: String? = null,
+    val pair: PairResponse? = null
+)
+
+enum class RotationPolicy(val label: String, val shortLabel: String) {
+    AUTO("Auto (Full Sensor)", "Auto"),
+    LANDSCAPE("Lock Landscape", "Land"),
+    PORTRAIT("Lock Portrait", "Port");
+
+    fun next(): RotationPolicy = when (this) {
+        AUTO -> LANDSCAPE
+        LANDSCAPE -> PORTRAIT
+        PORTRAIT -> AUTO
+    }
+}
+
+@Serializable
+data class AppUiPrefs(
+    val daisyTheme: String = "night",
+    val rotationPolicyName: String = "AUTO",
+    val defaultInputModeName: String = "TRACKPAD",
+    val defaultQualityPresetName: String = "SMART_AUTO"
+) {
+    val rotationPolicy: RotationPolicy
+        get() = RotationPolicy.entries.find { it.name == rotationPolicyName } ?: RotationPolicy.AUTO
+
+    val defaultInputMode: InputMode
+        get() = InputMode.entries.find { it.name == defaultInputModeName } ?: InputMode.TRACKPAD
+
+    val defaultQualityPreset: QualityPreset
+        get() = QualityPreset.entries.find { it.name == defaultQualityPresetName } ?: QualityPreset.SMART_AUTO
+}
+
+@Serializable
 data class PendingActionInfo(
     val action: String,
     @SerialName("execute_at_unix") val executeAtUnix: Long,
@@ -132,14 +169,17 @@ data class DisplayInfo(
 
 enum class QualityPreset(
     val label: String,
+    val shortLabel: String,
     val maxWidth: Int,
     val maxHeight: Int,
     val fps: Int,
     val bitrateKbps: Int
 ) {
-    AUTO("Auto (Adaptive)", 1280, 720, 45, 4500),
-    CRISP_LAN("Crisp (LAN 1080p)", 1920, 1080, 60, 10000),
-    DATA_SAVER("Data Saver (4G/5G)", 960, 540, 30, 1500)
+    SMART_AUTO("Smart Auto (Wi-Fi Best / 4G-5G Adaptive)", "Smart", 1920, 1080, 90, 18000),
+    ULTRA_120("Ultra 1080p 120fps (Wi-Fi 6)", "120fps", 1920, 1080, 120, 25000),
+    BEST_WIFI("Best 1080p 90fps", "90fps", 1920, 1080, 90, 18000),
+    ADAPTIVE_MOBILE("Adaptive 720p 60fps", "Adapt", 1280, 720, 60, 4500),
+    DATA_SAVER("Data Saver 540p 30fps", "Saver", 960, 540, 30, 1500)
 }
 
 enum class InputMode(val label: String) {
@@ -159,8 +199,8 @@ data class RemoteSessionUiState(
     val connected: Boolean = false,
     val route: String = "",
     val sessionId: String = "",
-    val width: Int = 1280,
-    val height: Int = 720,
+    val width: Int = 1920,
+    val height: Int = 1080,
     val fps: Int = 0,
     val rttMs: Int = 0,
     val kbps: Int = 0,
@@ -169,6 +209,7 @@ data class RemoteSessionUiState(
     val activeDisplay: Int = 0,
     val viewOnly: Boolean = false,
     val inputMode: InputMode = InputMode.TRACKPAD,
-    val qualityPreset: QualityPreset = QualityPreset.AUTO,
+    val qualityPreset: QualityPreset = QualityPreset.SMART_AUTO,
+    val qualitySummary: String = "",
     val disconnectReason: String? = null
 )

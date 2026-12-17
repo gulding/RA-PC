@@ -2,9 +2,8 @@
 
 Standalone, security-hardened Phone-to-PC remote desktop and power control app built with **Rust** (Windows Service + GPU Capture/NVENC Worker + Shared Android QUIC/P2P Core) and **Kotlin + Jetpack Compose** (Android hardware `MediaCodec` viewer + Biometric/Keystore security).
 
-> **Work in Progress — Current Status:**
-> - **Completed & Verified:** Windows `SYSTEM` Service (`RAPCAgent`), active-session DXGI Desktop Duplication + Media Foundation Hardware H.264 (`NVENC`) capture/encode worker (~62 FPS @ 1080p), built-in pure-Rust **`iroh 1.7.0` Post-Quantum P2P QUIC** server & Android `arm64-v8a`/`x86_64` native core, authenticated P2P Status/Power/Kick RPCs, and the Android Jetpack Compose `MediaCodec` viewer (all Rust and Kotlin tests passing).
-> - **Next Up / Known TODO:** Troubleshoot initial QR pairing reachability on LAN and add **direct QR pairing over built-in Iroh P2P** so first-time pairing works seamlessly even over 4G/5G or isolated Wi-Fi networks without requiring LAN HTTPS access.
+> **Current Status:**
+> - **Completed & Verified:** Windows `SYSTEM` Service (`RAPCAgent`), active-session DXGI Desktop Duplication + Media Foundation Hardware H.264 (`NVENC`) capture/encode worker (up to **120 FPS @ 1080p**), built-in pure-Rust **`iroh 1.7.0` Post-Quantum P2P QUIC** server & Android `arm64-v8a`/`x86_64` native core, **direct 4G/5G QR Pairing over Iroh P2P** (120s single-use window), **Smart Auto quality** (Wi-Fi → 1080p@90fps Best, 4G/5G → 720p@60fps Adaptive AIMD, plus manual Ultra 120fps), low-overhead PC optimizations (4 MiB UDP buffers, BBR congestion pacing, persistent NV12 pool, idle DXGI sleep), **DaisyUI v5 Dock & Thumb UI** with live **7-theme switcher** (`night`, `dim`, `dracula`, `business`, `forest`, `synthwave`, `nord`), and **In-App Full-Sensor Auto-Rotation** (Portrait Split-Trackpad + right-edge scroll strip ↔ Immersive Fullscreen Landscape).
 
 ---
 
@@ -13,7 +12,7 @@ Standalone, security-hardened Phone-to-PC remote desktop and power control app b
 - **Built-In Free Access From Anywhere (No VPN, No VPS, Zero Open Ports):** Embeds pure-Rust **`iroh` P2P QUIC** with **Post-Quantum hybrid TLS 1.3 (X25519 + ML-KEM-768)**, cryptographic Ed25519 `EndpointId` pinning, automatic UDP hole-punching, and zero-knowledge end-to-end encrypted relay fallback. Automatically uses Home Wi-Fi (LAN) when local and switches to P2P Anywhere on 4G/5G (optional manual WAN / Tailscale IP is also supported).
 - **Single Audited Rust Transport Core:** Both the Windows host and Android client share `rapc-protocol` + `quinn`/`iroh`/`rustls` (compiled into `librapc_client_core.so` for `arm64-v8a` & `x86_64`), eliminating cross-language protocol drift.
 - **Hardware-Backed Identity & Biometric Gate:** ECDSA P-256 private keys are generated inside **Android Keystore (TEE / StrongBox)** and never leave hardware. Starting a remote desktop session or sensitive power action prompts **Biometric / Device PIN** (`BiometricPrompt`) before signing a fresh 32-byte mutual challenge bound to the PC's pinned leaf TLS SHA-256 fingerprint.
-- **Locked-Down Pairing & Replay Defense:** Pairing is off by default and opens only for **60 seconds (single-use 128-bit QR token)** when you run `rapc-agent pair`. Enforces ±30s clock skew checks, a 60-second rolling nonce cache, and exponential per-peer brute-force lockout after 5 failures.
+- **Locked-Down Pairing & Replay Defense:** Pairing is off by default and opens only for **120 seconds (single-use 128-bit QR token)** when you run `rapc-agent pair` (works over both LAN HTTPS and built-in Iroh P2P). Enforces ±30s clock skew checks, a 60-second rolling nonce cache, and exponential per-peer brute-force lockout after 5 failures.
 - **Windows Session Isolation (Lock Screen & UAC):** `rapc-agent` runs in Session 0 (`SYSTEM`), owning all keys (`%ProgramData%\RA-PC`, NTFS-locked to `SYSTEM`/`Administrators`), and spawns `rapc-worker` inside the active console session over an ACL-hardened Named Pipe authenticated with a per-launch 256-bit token — enabling Lock Screen unlock, UAC prompts, and `Ctrl+Alt+Del` (`SendSAS`).
 - **Host Guardrails:**
   - Automatically releases all held keys/mouse buttons on disconnect or 10-minute idle timeout (opt-in `--auto-lock` flag available; manual **Lock** always available in-app).
@@ -101,7 +100,7 @@ This registers `RAPCAgent` as an Automatic `SYSTEM` Windows Service, restricts `
 ### Useful Commands
 ```powershell
 .\rust\target\release\rapc-worker.exe --self-test         # Benchmark DXGI + Hardware NVENC H.264
-.\rust\target\release\rapc-agent.exe pair                 # Open a 60s single-use QR pairing window
+.\rust\target\release\rapc-agent.exe pair                 # Open a 120s single-use QR pairing window (LAN + P2P)
 .\rust\target\release\rapc-agent.exe devices list         # List paired Android devices
 .\rust\target\release\rapc-agent.exe devices revoke <id>  # Immediately revoke & disconnect a phone
 .\rust\target\release\rapc-agent.exe kick                 # Immediately disconnect active remote session

@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::config::{AgentConfig, AuditLogger, DeviceStore, PairedDeviceRecord};
 
-pub const PAIRING_WINDOW_SECONDS: u64 = 60;
+pub const PAIRING_WINDOW_SECONDS: u64 = 120;
 
 pub struct PairingWindow {
     pub token: String,

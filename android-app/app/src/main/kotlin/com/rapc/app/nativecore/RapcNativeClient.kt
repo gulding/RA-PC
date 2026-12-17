@@ -87,6 +87,14 @@ object RapcNativeClient {
     ): String
 
     @JvmStatic
+    external fun nativeIrohPair(
+        irohId: String,
+        pairingToken: String,
+        deviceName: String,
+        publicKeySpkiB64: String
+    ): String
+
+    @JvmStatic
     external fun nativeSendMouseMove(handle: Long, relative: Boolean, x: Float, y: Float)
 
     @JvmStatic

@@ -327,10 +327,12 @@ fn build_transport_config() -> quinn::TransportConfig {
     transport.keep_alive_interval(Some(Duration::from_secs(3)));
     transport.datagram_receive_buffer_size(Some(65536));
     transport.datagram_send_buffer_size(65536);
-    transport.max_concurrent_uni_streams(256u32.into());
+    transport.max_concurrent_uni_streams(512u32.into());
     transport.max_concurrent_bidi_streams(16u32.into());
-    transport.receive_window((8 * 1024 * 1024u32).into());
-    transport.stream_receive_window((4 * 1024 * 1024u32).into());
+    transport.receive_window((16 * 1024 * 1024u32).into());
+    transport.stream_receive_window((8 * 1024 * 1024u32).into());
+    transport.send_window(12 * 1024 * 1024);
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     transport
 }
 

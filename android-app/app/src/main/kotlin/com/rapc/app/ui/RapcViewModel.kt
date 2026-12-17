@@ -7,11 +7,15 @@ import androidx.lifecycle.viewModelScope
 import com.rapc.app.crypto.BiometricHelper
 import com.rapc.app.crypto.RapcCrypto
 import com.rapc.app.data.PcRepository
+import com.rapc.app.data.UiPrefsRepository
+import com.rapc.app.model.AppUiPrefs
+import com.rapc.app.model.InputMode
 import com.rapc.app.model.PairingQrPayload
 import com.rapc.app.model.PcLiveStatus
 import com.rapc.app.model.PcProfile
 import com.rapc.app.model.QualityPreset
 import com.rapc.app.model.RemoteSessionUiState
+import com.rapc.app.model.RotationPolicy
 import com.rapc.app.network.RapcApiClient
 import com.rapc.app.network.WolSender
 import com.rapc.app.remote.RemoteSessionManager
@@ -24,11 +28,15 @@ import kotlinx.serialization.json.Json
 
 class RapcViewModel(application: Application) : AndroidViewModel(application) {
     private val repo = PcRepository(application)
+    private val uiPrefsRepo = UiPrefsRepository(application)
     private val api = RapcApiClient()
     private val json = Json { ignoreUnknownKeys = true }
 
     private val _profiles = MutableStateFlow(repo.loadAll())
     val profiles: StateFlow<List<PcProfile>> = _profiles.asStateFlow()
+
+    private val _uiPrefs = MutableStateFlow(uiPrefsRepo.load())
+    val uiPrefs: StateFlow<AppUiPrefs> = _uiPrefs.asStateFlow()
 
     private val _liveStatus = MutableStateFlow<Map<String, PcLiveStatus>>(emptyMap())
     val liveStatus: StateFlow<Map<String, PcLiveStatus>> = _liveStatus.asStateFlow()
@@ -52,9 +60,36 @@ class RapcViewModel(application: Application) : AndroidViewModel(application) {
         _bannerMessage.value = null
     }
 
+    fun setDaisyTheme(themeId: String) {
+        val next = _uiPrefs.value.copy(daisyTheme = themeId)
+        _uiPrefs.value = next
+        uiPrefsRepo.save(next)
+    }
+
+    fun setRotationPolicy(policy: RotationPolicy) {
+        val next = _uiPrefs.value.copy(rotationPolicyName = policy.name)
+        _uiPrefs.value = next
+        uiPrefsRepo.save(next)
+    }
+
+    fun cycleRotationPolicy() {
+        setRotationPolicy(_uiPrefs.value.rotationPolicy.next())
+    }
+
+    fun setDefaultInputMode(mode: InputMode) {
+        val next = _uiPrefs.value.copy(defaultInputModeName = mode.name)
+        _uiPrefs.value = next
+        uiPrefsRepo.save(next)
+    }
+
+    fun setDefaultQualityPreset(preset: QualityPreset) {
+        val next = _uiPrefs.value.copy(defaultQualityPresetName = preset.name)
+        _uiPrefs.value = next
+        uiPrefsRepo.save(next)
+    }
+
     fun refreshAllStatuses() {
-        val list = _profiles.value
-        list.forEach { pc -> refreshStatus(pc) }
+        _profiles.value.forEach { pc -> refreshStatus(pc) }
     }
 
     fun refreshStatus(pc: PcProfile) {
@@ -92,11 +127,11 @@ class RapcViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            _bannerMessage.value = "Pairing with ${payload.name}..."
+            _bannerMessage.value = "Pairing securely with ${payload.name} (LAN / P2P)..."
             api.pairFromQr(payload).fold(
                 onSuccess = { profile ->
                     _profiles.value = repo.upsert(profile)
-                    _bannerMessage.value = "Paired securely with ${profile.name} (Pinned TLS 1.3)"
+                    _bannerMessage.value = "Paired securely with ${profile.name}!"
                     refreshStatus(profile)
                 },
                 onFailure = { err ->
@@ -123,7 +158,7 @@ class RapcViewModel(application: Application) : AndroidViewModel(application) {
     fun connectRemote(
         activity: FragmentActivity,
         pc: PcProfile,
-        preset: QualityPreset = QualityPreset.AUTO
+        preset: QualityPreset? = null
     ) {
         viewModelScope.launch {
             if (pc.requireBiometricForRemote) {
@@ -138,7 +173,8 @@ class RapcViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             _activeRemotePc.value = pc
-            sessionManager.connect(pc, preset)
+            sessionManager.connect(pc, preset ?: _uiPrefs.value.defaultQualityPreset)
+            sessionManager.setInputMode(_uiPrefs.value.defaultInputMode)
         }
     }
 

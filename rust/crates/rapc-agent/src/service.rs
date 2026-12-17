@@ -70,6 +70,7 @@ fn run_service_inner() -> Result<()> {
     })?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?;
     let cfg = crate::config::AgentConfig::new(None, None, None, false, false, 600, true);

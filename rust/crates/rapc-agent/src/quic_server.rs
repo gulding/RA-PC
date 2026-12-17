@@ -2,23 +2,26 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
+use socket2::{Domain, Protocol, Socket, Type};
 use rapc_protocol::{
     ActiveSessionInfo, ControlMessage, InputEvent, MAX_CONTROL_FRAME_BYTES, MouseMoveDatagram,
-    PROTOCOL_VERSION, RpcCommand, StatusResponse, VideoFrameHeader, WorkerIpcCommand,
-    WorkerIpcEvent, build_quic_server_config, generate_random_hex, now_unix_millis,
-    now_unix_seconds, read_json_frame, sha256_bytes, verify_timestamp_skew, write_json_frame,
+    PROTOCOL_VERSION, PairRequest, PairResponse, RpcCommand, StatusResponse, VideoFrameHeader,
+    WorkerIpcCommand, WorkerIpcEvent, build_quic_server_config, generate_random_hex,
+    now_unix_millis, now_unix_seconds, read_json_frame, sha256_bytes, verify_timestamp_skew,
+    write_json_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::netinfo::detect_network_summary;
 use crate::power::{PowerController, lock_workstation_now, uptime_seconds};
 use crate::security::{ActiveSessionSlot, SecurityState};
 use crate::worker_supervisor::{WorkerMessage, WorkerSession};
@@ -195,8 +198,24 @@ pub async fn run_quic_server(
 ) -> Result<()> {
     let server_cfg = build_quic_server_config(&cert_pem, &key_pem)?;
     let bind_addr: SocketAddr = format!("0.0.0.0:{quic_port}").parse()?;
-    let endpoint = quinn::Endpoint::server(server_cfg, bind_addr)?;
-    tracing::info!("RA-PC Direct QUIC listening on udp://{bind_addr}");
+
+    // Configure 4 MiB OS UDP send/recv buffers so bursty 1080p IDR keyframes never drop in the Windows kernel
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind_addr.into())?;
+    let std_udp: std::net::UdpSocket = sock.into();
+
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| anyhow::anyhow!("No async runtime available for QUIC"))?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_cfg),
+        std_udp,
+        runtime,
+    )?;
+    tracing::info!("RA-PC Direct QUIC listening on udp://{bind_addr} (4 MiB UDP buffers)");
 
     loop {
         tokio::select! {
@@ -300,6 +319,21 @@ async fn handle_peer_connection(
     .await??;
 
     match first_msg {
+        ControlMessage::PairP2pRequest {
+            protocol_version,
+            request,
+        } => {
+            handle_p2p_pairing(
+                sec,
+                conn,
+                &mut ctrl_send,
+                peer_ip,
+                &peer_str,
+                protocol_version,
+                request,
+            )
+            .await
+        }
         ControlMessage::RpcRequest {
             protocol_version,
             device_id,
@@ -355,10 +389,79 @@ async fn handle_peer_connection(
             .await
         }
         _ => {
-            send_error(&mut ctrl_send, "bad_handshake", "Expected ClientHello or RpcRequest").await;
+            send_error(
+                &mut ctrl_send,
+                "bad_handshake",
+                "Expected ClientHello, RpcRequest, or PairP2pRequest",
+            )
+            .await;
             Ok(())
         }
     }
+}
+
+async fn handle_p2p_pairing(
+    sec: Arc<SecurityState>,
+    conn: PeerConn,
+    ctrl_send: &mut PeerSend,
+    peer_ip: IpAddr,
+    peer_str: &str,
+    protocol_version: u32,
+    req: PairRequest,
+) -> Result<()> {
+    if protocol_version != PROTOCOL_VERSION {
+        send_error(ctrl_send, "version_mismatch", "Unsupported protocol version").await;
+        return Ok(());
+    }
+    if sec.rate_limiter.lock().await.is_banned(peer_ip) {
+        send_error(ctrl_send, "rate_limited", "Peer temporarily locked out").await;
+        return Ok(());
+    }
+    if !sec.consume_pairing_token(&req.pairing_token).await {
+        sec.record_auth_fail(peer_ip, None, "Invalid or expired P2P pairing token")
+            .await;
+        send_error(
+            ctrl_send,
+            "pair_rejected",
+            "Pairing window closed or token invalid — run `rapc-agent pair` again",
+        )
+        .await;
+        return Ok(());
+    }
+
+    let rec = match sec
+        .register_device(req.device_name, req.public_key_spki_b64, peer_str)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            send_error(ctrl_send, "bad_key", &e.to_string()).await;
+            return Ok(());
+        }
+    };
+
+    let net = detect_network_summary();
+    let resp = PairResponse {
+        device_id: rec.device_id,
+        pc_name: sec.config.pc_name.clone(),
+        mac: net.mac_address,
+        broadcast: net.broadcast_ip,
+        wan_host: net.tailscale_ip,
+        iroh_id: sec.iroh_endpoint_id.clone(),
+        quic_port: sec.config.quic_port,
+        capabilities: PowerController::capabilities(sec.config.dry_run),
+    };
+
+    write_json_frame(
+        ctrl_send,
+        &ControlMessage::PairP2pResponse { response: resp },
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await?;
+    ctrl_send.finish();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    conn.close("pair_done");
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -517,8 +620,8 @@ async fn handle_remote_desktop_session(
     }
     let max_width = max_width.clamp(320, 3840);
     let max_height = max_height.clamp(240, 2160);
-    let target_fps = target_fps.clamp(5, 60);
-    let bitrate_kbps = bitrate_kbps.clamp(300, 25_000);
+    let target_fps = target_fps.clamp(5, 120);
+    let bitrate_kbps = bitrate_kbps.clamp(300, 50_000);
 
     if verify_timestamp_skew(client_ts, now_unix_seconds()).is_err() {
         sec.record_auth_fail(peer_ip, Some(&device_id), "QUIC hello timestamp skew")
@@ -787,11 +890,17 @@ async fn handle_remote_desktop_session(
         }
     });
 
-    let mut abr_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut abr_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut ceiling_bitrate = bitrate_kbps;
     let mut current_bitrate = bitrate_kbps;
     let mut target_w = max_width;
     let mut target_h = max_height;
+    let mut ceiling_fps = target_fps;
     let mut cur_fps = target_fps;
+    let mut prev_lost_packets = 0u64;
+    let mut clean_ticks = 0u32;
+    let in_flight_video = Arc::new(AtomicU32::new(0));
+    let mut drop_until_keyframe = false;
     let mut last_keyframe_req = Instant::now() - Duration::from_secs(5);
     let mut disconnect_reason = "client_disconnected".to_string();
 
@@ -821,8 +930,11 @@ async fn handle_remote_desktop_session(
                     ControlMessage::SetQuality { max_width, max_height, target_fps, bitrate_kbps } => {
                         target_w = max_width.clamp(320, 3840);
                         target_h = max_height.clamp(240, 2160);
-                        cur_fps = target_fps.clamp(5, 60);
-                        current_bitrate = bitrate_kbps.clamp(300, 25_000);
+                        ceiling_fps = target_fps.clamp(5, 120);
+                        cur_fps = ceiling_fps;
+                        ceiling_bitrate = bitrate_kbps.clamp(300, 50_000);
+                        current_bitrate = ceiling_bitrate;
+                        clean_ticks = 0;
                         let _ = worker.send(WorkerIpcCommand::UpdateQuality {
                             max_width: target_w,
                             max_height: target_h,
@@ -870,7 +982,20 @@ async fn handle_remote_desktop_session(
             worker_msg = worker.msg_rx.recv() => {
                 match worker_msg {
                     Some(WorkerMessage::VideoFrame { header, nal_bytes }) => {
-                        send_video_frame_peer(&conn, header, nal_bytes);
+                        if header.is_keyframe() {
+                            drop_until_keyframe = false;
+                            send_video_frame_peer(&conn, header, nal_bytes, &in_flight_video);
+                        } else if drop_until_keyframe {
+                            // Wait for the requested clean IDR keyframe so the decoder never sees a broken P-frame chain
+                        } else if in_flight_video.load(Ordering::Relaxed) >= 6 {
+                            drop_until_keyframe = true;
+                            if last_keyframe_req.elapsed() >= Duration::from_millis(300) {
+                                last_keyframe_req = Instant::now();
+                                let _ = worker.try_send(WorkerIpcCommand::RequestKeyframe);
+                            }
+                        } else {
+                            send_video_frame_peer(&conn, header, nal_bytes, &in_flight_video);
+                        }
                     }
                     Some(WorkerMessage::Event(WorkerIpcEvent::ConfigChanged {
                         active_display,
@@ -930,18 +1055,46 @@ async fn handle_remote_desktop_session(
                         break;
                     }
                 }
-                let (rtt_ms, lost) = conn.stats_snapshot();
-                if rtt_ms > 180 || (lost > 20 && current_bitrate > 1500) {
-                    let next_br = ((current_bitrate as f32) * 0.75).max(800.0) as u32;
-                    if next_br != current_bitrate {
+                // Bidirectional AIMD Adaptive Bitrate (steps down fast on loss/RTT spikes, recovers smoothly)
+                let (rtt_ms, total_lost) = conn.stats_snapshot();
+                let lost_delta = total_lost.saturating_sub(prev_lost_packets);
+                prev_lost_packets = total_lost;
+
+                if rtt_ms > 150 || lost_delta >= 4 {
+                    clean_ticks = 0;
+                    let next_br = ((current_bitrate as f32) * 0.75).max(1000.0) as u32;
+                    let next_fps = if rtt_ms > 200 {
+                        cur_fps.min(30)
+                    } else {
+                        cur_fps.min(45)
+                    };
+                    if next_br != current_bitrate || next_fps != cur_fps {
                         current_bitrate = next_br;
+                        cur_fps = next_fps;
                         let _ = worker.send(WorkerIpcCommand::UpdateQuality {
                             max_width: target_w,
                             max_height: target_h,
-                            target_fps: cur_fps.min(30),
+                            target_fps: cur_fps,
                             bitrate_kbps: current_bitrate,
                         }).await;
                     }
+                } else if rtt_ms < 85 && lost_delta == 0 {
+                    clean_ticks = clean_ticks.saturating_add(1);
+                    if clean_ticks >= 4 && (current_bitrate < ceiling_bitrate || cur_fps < ceiling_fps) {
+                        clean_ticks = 0;
+                        current_bitrate = ((current_bitrate as f32) * 1.18)
+                            .round()
+                            .min(ceiling_bitrate as f32) as u32;
+                        cur_fps = ceiling_fps;
+                        let _ = worker.send(WorkerIpcCommand::UpdateQuality {
+                            max_width: target_w,
+                            max_height: target_h,
+                            target_fps: cur_fps,
+                            bitrate_kbps: current_bitrate,
+                        }).await;
+                    }
+                } else {
+                    clean_ticks = 0;
                 }
             }
         }
@@ -994,8 +1147,15 @@ async fn handle_remote_desktop_session(
     Ok(())
 }
 
-fn send_video_frame_peer(conn: &PeerConn, header: VideoFrameHeader, nal_bytes: Vec<u8>) {
+fn send_video_frame_peer(
+    conn: &PeerConn,
+    header: VideoFrameHeader,
+    nal_bytes: Vec<u8>,
+    in_flight: &Arc<AtomicU32>,
+) {
+    in_flight.fetch_add(1, Ordering::Relaxed);
     let conn = conn.clone();
+    let counter = Arc::clone(in_flight);
     tokio::spawn(async move {
         if let Ok(mut send) = conn.open_uni().await {
             let hdr_bytes = header.encode();
@@ -1004,6 +1164,7 @@ fn send_video_frame_peer(conn: &PeerConn, header: VideoFrameHeader, nal_bytes: V
                 send.finish();
             }
         }
+        counter.fetch_sub(1, Ordering::Relaxed);
     });
 }
 

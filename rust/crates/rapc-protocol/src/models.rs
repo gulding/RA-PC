@@ -304,6 +304,14 @@ pub enum ControlMessage {
     RpcKickResponse {
         kicked: bool,
     },
+    /// First-time QR pairing directly over built-in Iroh P2P (works even on 4G/5G)
+    PairP2pRequest {
+        protocol_version: u32,
+        request: PairRequest,
+    },
+    PairP2pResponse {
+        response: PairResponse,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
